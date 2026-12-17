@@ -55,6 +55,7 @@ git push -u origin main
 1. Open `colab_run.ipynb` in Google Colab (select **Runtime -> Change runtime type -> T4 GPU** if you plan to burn in subtitles).
 2. `REPO_URL` in Cell 1 is pre-filled with `https://github.com/sazindux/turbo-tv-streamer.git` — update it only if you forked the repository.
 3. Click **Runtime -> Run all**. If `GDRIVE_TOKEN` is not set, approve the Google **Allow popup** that appears in Cell 2 (this authenticates Drive via `auth.authenticate_user()` before `bot.py` starts). Then send any video file to your bot on Telegram.
+4. Re-running works safely: the launcher resets its working directory, reuses the existing clone (set `FORCE_RECLONE = True` in Cell 1 to pull the latest commit) and stops any previous bot instance before starting a new one.
 
 ## Bot Commands
 - `/start` — Check bot status and encoder mode (NVENC GPU vs CPU).
