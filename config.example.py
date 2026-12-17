@@ -1,0 +1,20 @@
+"""Local configuration template for turbo-tv-streamer.
+
+On Google Colab, store these values in Colab Secrets instead of committing
+a real config.py file. For local runs, copy this file to `config.py`.
+"""
+
+API_ID = 12345678
+API_HASH = "your_telegram_api_hash"
+BOT_TOKEN = "123456789:your_telegram_bot_token"
+OWNER_ID = 123456789  # Your numeric Telegram user ID
+
+# Parallel upload.GetFile workers (default 16 across 4 media sessions)
+CONCURRENCY = 16
+
+# Local Colab SSD directories
+DOWNLOAD_DIR = "/content/tmp_downloads"
+FONTS_DIR = "/content/custom_fonts"
+
+# Target Google Drive folder name
+DRIVE_FOLDER_NAME = "Telegram_Videos"

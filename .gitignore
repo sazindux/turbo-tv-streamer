@@ -1,0 +1,25 @@
+# Telegram sessions & secrets
+*.session
+*.session-journal
+.bot_session_*.txt
+.env
+config.py
+token.json
+credentials.json
+client_secret*.json
+
+# Runtime & media directories
+tmp_downloads/
+custom_fonts/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Notebook & OS artifacts
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
