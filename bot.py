@@ -44,7 +44,7 @@ from pyrogram.types import (
     Message,
 )
 
-from drive_auth import DriveManager
+from drive_auth import DriveManager, generate_random_filename
 from subtitle_engine import (
     DEFAULT_FONTS_DIR,
     SUPPORTED_SUB_EXTENSIONS,
@@ -628,6 +628,15 @@ class TurboTVBot:
             upload_name = job.filename
             encoder_used = "copy"
 
+            # Privacy: the Drive file is stored under an unpredictable random
+            # name; the original title is shown only in this private Telegram
+            # chat and never sent to Google Drive.
+            if job.mode == "orig":
+                drive_ext = Path(job.filename).suffix or ".mp4"
+            else:
+                drive_ext = ".mp4"  # remux / extsub / emb outputs are always MP4
+            drive_name = generate_random_filename(drive_ext)
+
             if job.mode == "remux":
                 upload_name = f"{base_stem}.mp4"
                 output_path = str(Path(job.work_dir) / upload_name)
@@ -712,13 +721,14 @@ class TurboTVBot:
             result = await asyncio.to_thread(
                 self.drive.upload_video,
                 output_path,
-                upload_name,
+                drive_name,
                 on_upload_progress,
             )
 
             final_text = (
                 f"<b>Upload Complete</b>\n"
-                f"File: <code>{esc(result['name'])}</code>\n"
+                f"Original: <code>{esc(job.filename)}</code>\n"
+                f"Drive File: <code>{esc(result['name'])}</code>\n"
                 f"Size: <code>{format_size(result['size'])}</code> | Mode: <code>{esc(encoder_used)}</code>\n\n"
                 f"<b>TV Fullscreen Link</b>\n"
                 f"{result['preview_url']}\n\n"
@@ -787,6 +797,7 @@ class TurboTVBot:
             for idx, item in enumerate(items[:25], start=1):
                 lines.append(
                     f"{idx}. <code>{esc(item['name'])}</code> (<code>{format_size(item['size'])}</code>)\n"
+                    f"ID: <code>{esc(item['id'])}</code>\n"
                     f"{item['preview_url']}"
                 )
             if len(items) > 25:

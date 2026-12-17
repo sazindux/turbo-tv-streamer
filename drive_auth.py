@@ -20,6 +20,8 @@ import json
 import logging
 import mimetypes
 import os
+import secrets
+import string
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -35,6 +37,24 @@ logger = logging.getLogger("turbo_tv.drive")
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 UPLOAD_CHUNK_SIZE = 100 * 1024 * 1024  # 100 MB chunks for high-speed Colab uploads
 SESSION_FILE_PREFIX = ".bot_session_"
+
+
+def generate_random_filename(ext: str = ".mp4", length: int = 12) -> str:
+    """Return an unpredictable random filename such as ``x8k2m9p4q1v7.mp4``.
+
+    The body is drawn from lowercase a-z + 0-9 with `secrets.choice`, so it is
+    cryptographically random and carries no information about the original
+    Telegram filename or media title (36^12 ~= 4.7e18 combinations). Only the
+    normalized file extension is preserved so browsers/Drive can still serve
+    the file correctly.
+    """
+    clean = "".join(ch for ch in str(ext).lower() if ch.isalnum())
+    suffix = f".{clean}" if clean else ".mp4"
+    if len(suffix) > 8:  # guard against pathological extensions
+        suffix = suffix[:8]
+    alphabet = string.ascii_lowercase + string.digits
+    body = "".join(secrets.choice(alphabet) for _ in range(max(1, int(length))))
+    return body + suffix
 
 
 def _read_colab_secret(key: str) -> Optional[str]:
@@ -324,10 +344,27 @@ class DriveManager:
         total_size = path.stat().st_size
         mime_type, _ = mimetypes.guess_type(upload_name)
         if not mime_type:
+            fallback_mimes = {
+                ".mkv": "video/x-matroska",
+                ".webm": "video/webm",
+                ".avi": "video/x-msvideo",
+                ".mov": "video/quicktime",
+                ".ts": "video/mp2t",
+            }
+            mime_type = fallback_mimes.get(Path(upload_name).suffix.lower())
+        if not mime_type:
             mime_type = "video/mp4" if upload_name.lower().endswith(".mp4") else "application/octet-stream"
 
         service = self._get_service()
-        metadata = {"name": upload_name, "parents": [folder_id]}
+        # Privacy: the Drive filename is a random token supplied by the caller.
+        # Deliberately keep `description` empty and set NO `appProperties`, so
+        # no original title, year, language, or Telegram filename can leak
+        # into Drive metadata and be indexed/searched.
+        metadata = {
+            "name": upload_name,
+            "parents": [folder_id],
+            "description": "",
+        }
         media = MediaFileUpload(
             str(path),
             mimetype=mime_type,

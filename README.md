@@ -7,6 +7,7 @@ Personal Telegram-to-Google-Drive video streamer designed for 1-click Google Col
 - **Single-Login Persistence**: Saves the Pyrogram bot session string in your `Telegram_Videos` Google Drive folder (`.bot_session_<prefix>.txt`) to avoid repeated `ImportBotAuthorization` FloodWaits.
 - **Automatic Colab Drive Auth (default)**: Uses Google Colab's built-in browser login (`google.colab.auth.authenticate_user()`), so there is **no Google Cloud OAuth setup and no `GDRIVE_TOKEN` secret required** — just click Allow in the popup. Uploads in 100 MB resumable chunks and returns fullscreen `/preview` and `/view` links.
 - **Optional Zero-Popup Mode**: Set a personal OAuth2 Refresh Token JSON (`GDRIVE_TOKEN`) in Colab Secrets to skip the popup entirely (headless/scheduled runs).
+- **Randomized Drive Filenames (Anti-Indexing)**: Every upload is stored in Drive under an unpredictable random name (e.g. `x8k2m9p4q1v7.mp4`) with an empty description and no appProperties — no movie titles, years, languages, or Telegram filenames ever reach Drive metadata. The original title is shown only in your private Telegram chat next to each link.
 - **Method A Sinhala Subtitle Engine**: Converts `.srt`, `.ass`, `.ssa`, `.vtt`, and `.zip` subtitles (or embedded MKV text tracks) to clean UTF-8 ASS v4+ using static hinted `Noto Sans Sinhala` TTF fonts with `-vf "ass=...:fontsdir=..."` and live 5-frame font-size previews.
 - **Auto GPU Encoding**: Detects Colab T4 GPUs (`h264_nvenc`) with `libx264` CPU fallback.
 
