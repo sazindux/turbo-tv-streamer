@@ -1,8 +1,16 @@
 """Google Drive authentication, folder persistence, and resumable media uploads.
 
-Loads an OAuth2 refresh token JSON from Colab Secrets (`GDRIVE_TOKEN`),
-environment variable (`GDRIVE_TOKEN`), or a local `token.json` file with
-zero interactive browser popups.
+Two authentication modes:
+
+1. Default — Colab interactive browser login: uses Google Colab's built-in
+   `google.colab.auth.authenticate_user()` Allow popup plus application default
+   credentials (`google.auth.default()`) with
+   `googleapiclient.discovery.build("drive", "v3")`. No Google Cloud OAuth
+   client setup and no `GDRIVE_TOKEN` secret are required.
+2. Optional zero-popup mode — when a `GDRIVE_TOKEN` Colab Secret, env var, or
+   local `token.json` file provides an OAuth2 authorized-user JSON, the legacy
+   refresh-token flow (`Credentials.from_authorized_user_info` + automatic
+   refresh) is used instead.
 """
 
 from __future__ import annotations
@@ -29,33 +37,53 @@ UPLOAD_CHUNK_SIZE = 100 * 1024 * 1024  # 100 MB chunks for high-speed Colab uplo
 SESSION_FILE_PREFIX = ".bot_session_"
 
 
-def _load_token_json() -> Dict[str, Any]:
-    """Load OAuth authorized_user JSON from Colab Secrets, env, or local file."""
-    raw_token: Optional[str] = None
+def _read_colab_secret(key: str) -> Optional[str]:
+    """Read a Colab Secret without crashing when it is missing or blocked.
 
-    # 1. Try Google Colab Secrets first
+    Handles `SecretNotFoundError` (secret does not exist) and
+    `NotebookAccessError` (notebook access toggle disabled) from
+    `google.colab.errors`, plus any other Colab/userdata failure, by simply
+    returning None so the caller can fall back to the browser-login path.
+    """
     try:
         from google.colab import userdata  # type: ignore
-
-        raw_token = userdata.get("GDRIVE_TOKEN")
     except Exception:
-        raw_token = None
+        return None
+
+    try:
+        return userdata.get(key)
+    except Exception as exc:
+        logger.info(
+            "Colab secret '%s' not usable (%s); using browser login instead.",
+            key,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _load_optional_token_json() -> Optional[Dict[str, Any]]:
+    """Return an OAuth authorized_user JSON when GDRIVE_TOKEN is explicitly set.
+
+    Looks in Colab Secrets (`GDRIVE_TOKEN`), then the `GDRIVE_TOKEN` env var,
+    then a local `token.json` file. Returns None when none is provided so the
+    caller falls back to Colab's interactive browser login. A malformed or
+    incomplete token still raises, because the user clearly opted in to the
+    refresh-token mode.
+    """
+    raw_token: Optional[str] = _read_colab_secret("GDRIVE_TOKEN")
 
     # 2. Fallback to environment variable
-    if not raw_token:
+    if not raw_token or not raw_token.strip():
         raw_token = os.environ.get("GDRIVE_TOKEN")
 
-    # 3. Fallback to local token.json (for local testing)
-    if not raw_token:
+    # 3. Fallback to local token.json (for local/zero-popup testing)
+    if not raw_token or not raw_token.strip():
         local_token = Path("token.json")
         if local_token.is_file():
             raw_token = local_token.read_text(encoding="utf-8")
 
     if not raw_token or not raw_token.strip():
-        raise RuntimeError(
-            "Missing GDRIVE_TOKEN. Add your Google OAuth authorized_user JSON "
-            "to Colab Secrets as 'GDRIVE_TOKEN' or set the GDRIVE_TOKEN env var."
-        )
+        return None
 
     try:
         data = json.loads(raw_token)
@@ -72,29 +100,114 @@ def _load_token_json() -> Dict[str, Any]:
     return data
 
 
+def _in_colab_kernel() -> bool:
+    """True only inside a live Colab notebook kernel (popup-capable process).
+
+    Detached subprocesses (e.g. `python bot.py` launched by the notebook) do
+    not own the IPython ZMQ kernel shell, so they cannot complete the
+    interactive browser popup and must rely on credentials granted earlier by
+    the notebook kernel.
+    """
+    try:
+        from IPython import get_ipython  # type: ignore
+    except Exception:
+        return False
+
+    shell = get_ipython()
+    return shell is not None and hasattr(shell, "kernel")
+
+
+def _ensure_colab_default_credentials() -> None:
+    """Ensure Google application default credentials exist for this process.
+
+    Prefers credentials already granted by `google.colab.auth.authenticate_user()`
+    (e.g. run in the notebook kernel before `bot.py` was launched). Only when
+    running inside a live Colab kernel with no credentials yet does this
+    trigger the interactive Allow popup itself; otherwise a clear RuntimeError
+    explains how to authenticate.
+    """
+    try:
+        import google.auth  # type: ignore
+    except Exception as exc:  # pragma: no cover - google-auth ships with the client lib
+        raise RuntimeError(
+            "google-auth is required for Colab browser login "
+            "(installed together with google-api-python-client)."
+        ) from exc
+
+    try:
+        google.auth.default()
+        return
+    except Exception:
+        pass
+
+    if not _in_colab_kernel():
+        raise RuntimeError(
+            "No Google credentials found and GDRIVE_TOKEN is not set. Run the "
+            "Colab launcher cell first (it calls auth.authenticate_user()), or "
+            "provide GDRIVE_TOKEN via Colab Secrets/env/token.json."
+        )
+
+    try:
+        from google.colab import auth  # type: ignore
+
+        auth.authenticate_user()
+    except Exception as exc:
+        raise RuntimeError(f"Colab browser authentication failed: {exc}") from exc
+
+    try:
+        google.auth.default()
+    except Exception as exc:
+        raise RuntimeError(
+            "Colab browser authentication completed but no default credentials "
+            f"are available: {exc}"
+        ) from exc
+
+
 class DriveManager:
-    """Thread-safe Google Drive manager for videos and bot session persistence."""
+    """Thread-safe Google Drive manager for videos and bot session persistence.
+
+    Authentication modes:
+    - "oauth_token": a `GDRIVE_TOKEN` secret/env var/token.json was provided
+      explicitly; uses the personal OAuth2 refresh-token with zero popups.
+    - "colab_default" (default): uses Colab's built-in browser login
+      (`google.colab.auth.authenticate_user()`) and application default
+      credentials, exactly like the standard Colab Drive API workflow.
+    """
 
     def __init__(self, folder_name: str = "Telegram_Videos") -> None:
         self.folder_name = folder_name
         self._lock = threading.Lock()
+        self._auth_mode: str = "colab_default"
         self._creds = self._build_credentials()
         self._folder_id: Optional[str] = None
 
-    def _build_credentials(self) -> Credentials:
-        token_info = _load_token_json()
-        creds = Credentials.from_authorized_user_info(token_info, scopes=SCOPES)
-        if not creds.valid or creds.expired or not creds.token:
-            creds.refresh(Request())
-        return creds
+    def _build_credentials(self) -> Optional[Credentials]:
+        token_info = _load_optional_token_json()
+        if token_info is not None:
+            creds = Credentials.from_authorized_user_info(token_info, scopes=SCOPES)
+            if not creds.valid or creds.expired or not creds.token:
+                creds.refresh(Request())
+            self._auth_mode = "oauth_token"
+            logger.info("Drive auth mode: oauth_token (GDRIVE_TOKEN, zero popup).")
+            return creds
+
+        # Default: Colab interactive browser login via application default creds.
+        _ensure_colab_default_credentials()
+        self._auth_mode = "colab_default"
+        logger.info("Drive auth mode: colab_default (Colab browser login).")
+        return None
 
     def _get_service(self):
         """Return a fresh Drive v3 client with a guaranteed valid access token."""
         with self._lock:
-            if not self._creds.valid or self._creds.expired or not self._creds.token:
-                self._creds.refresh(Request())
-            creds = self._creds
-        return build("drive", "v3", credentials=creds, cache_discovery=False)
+            if self._auth_mode == "oauth_token" and self._creds is not None:
+                if not self._creds.valid or self._creds.expired or not self._creds.token:
+                    self._creds.refresh(Request())
+                return build(
+                    "drive", "v3", credentials=self._creds, cache_discovery=False
+                )
+            # colab_default: metadata-backed ADC credentials refresh themselves.
+            return build("drive", "v3", cache_discovery=False)
 
     def ensure_folder(self) -> str:
         """Locate or create the target folder in Google Drive and cache its ID."""

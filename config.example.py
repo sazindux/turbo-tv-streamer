@@ -18,3 +18,8 @@ FONTS_DIR = "/content/custom_fonts"
 
 # Target Google Drive folder name
 DRIVE_FOLDER_NAME = "Telegram_Videos"
+
+# Google Drive auth: on Colab the browser Allow popup (auth.authenticate_user())
+# is used by default — nothing to configure here. For optional zero-popup runs,
+# provide an OAuth authorized-user JSON via the GDRIVE_TOKEN Colab Secret/env
+# var or a local token.json file.
