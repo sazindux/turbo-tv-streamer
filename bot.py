@@ -4,7 +4,8 @@ Designed for 1-click Google Colab deployment and Android TV browser playback.
 Features:
 - Single-login Pyrogram session persistence in Google Drive
 - Startup FloodWait automatic countdown retry loop
-- 16x parallel pipelined upload.GetFile downloader across 4 DC media sessions
+- Resilient parallel upload.GetFile downloader: one dedicated MTProto media
+  session per worker with automatic session recreation and exponential backoff
 - Method A ASS v4+ Sinhala subtitle burn-in with live 5-frame font-size previews
 - Minimalist emoji-free, blockquote-free HTML UI (<b> and <code> only)
 """
@@ -126,7 +127,7 @@ def load_config() -> Dict[str, object]:
         "API_HASH": str(api_hash),
         "BOT_TOKEN": str(bot_token),
         "OWNER_ID": int(owner_id_raw),  # type: ignore[arg-type]
-        "CONCURRENCY": int(_get_secret("CONCURRENCY", "16") or "16"),
+        "CONCURRENCY": int(_get_secret("CONCURRENCY", "4") or "4"),
         "DOWNLOAD_DIR": _get_secret("DOWNLOAD_DIR", "/content/tmp_downloads") or "/content/tmp_downloads",
         "FONTS_DIR": _get_secret("FONTS_DIR", DEFAULT_FONTS_DIR) or DEFAULT_FONTS_DIR,
         "DRIVE_FOLDER_NAME": _get_secret("DRIVE_FOLDER_NAME", "Telegram_Videos") or "Telegram_Videos",
@@ -166,61 +167,143 @@ def esc(text: object) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 16x Pipelined MTProto Downloader (4 Media Sessions per DC + os.pwrite)
+# Resilient Pipelined MTProto Downloader (dedicated media session per worker)
 # ---------------------------------------------------------------------------
 CHUNK_SIZE = 1024 * 1024  # 1 MiB (valid Telegram upload.GetFile limit)
-MEDIA_SESSION_POOL_SIZE = 4
-MAX_CHUNK_RETRIES = 6
+
+# Conservative parallelism: too many concurrent upload.GetFile invocations over
+# a few media sockets triggers DC disconnects ("Connection lost" /
+# "[Errno 32] Broken pipe"). 2-4 dedicated worker sessions is the sweet spot.
+MIN_WORKERS = 2
+MAX_WORKERS = 4
+
+# Per-chunk retry budget: a chunk is retried (with session recreation and
+# exponential backoff) up to this many times before the download aborts.
+MAX_CHUNK_RETRIES = 5
+
+# Attempts to start one MTProto media session (initial pool or recreation).
+MEDIA_SESSION_START_RETRIES = 3
+
+# FloodWait handling: sleep the requested time, then retry the same offset.
+MAX_FLOODWAIT_RETRIES = 8
+MAX_FLOODWAIT_SLEEP = 600  # abort if Telegram demands a longer wait than this
+
+# Transient transport/network errors that must NOT abort the download: the
+# broken MTProto Session is safely stopped, recreated, and the exact same
+# chunk offset is retried. (BrokenPipeError/ConnectionResetError are
+# ConnectionError subclasses; asyncio.TimeoutError == TimeoutError on
+# Python >= 3.11 but kept explicit for older interpreters.)
+TRANSIENT_NET_ERRORS = (
+    OSError,
+    ConnectionError,
+    BrokenPipeError,
+    TimeoutError,
+    asyncio.TimeoutError,
+)
 
 
 class TurboDownloader:
-    """Downloads large Telegram media using 16 parallel upload.GetFile workers."""
+    """Downloads large Telegram media using parallel upload.GetFile workers.
 
-    def __init__(self, client: Client, concurrency: int = 16) -> None:
+    Every worker owns a dedicated MTProto media session. When a worker hits a
+    transient transport error ("Connection lost", "[Errno 32] Broken pipe",
+    timeouts), the broken session is safely stopped, a fresh one is started
+    from the shared auth key, and the exact same chunk offset is retried with
+    exponential backoff. The download aborts only when a single chunk exceeds
+    MAX_CHUNK_RETRIES retries.
+    """
+
+    def __init__(self, client: Client, concurrency: int = MAX_WORKERS) -> None:
         self.client = client
-        self.concurrency = max(4, min(32, concurrency))
-
-    async def _create_media_pool(self, dc_id: int) -> List[Session]:
-        """Create 4 dedicated MTProto media sessions connected to target dc_id."""
-        main_dc_id = await self.client.storage.dc_id()
-        test_mode = await self.client.storage.test_mode()
-
-        if dc_id != main_dc_id:
-            auth_key = await Auth(self.client, dc_id, test_mode).create()
-            # Authorize the new DC key once, then share it across the 4 media sockets
-            first = Session(self.client, dc_id, auth_key, test_mode, is_media=True)
-            await first.start()
-            exported = await self.client.invoke(
-                raw.functions.auth.ExportAuthorization(dc_id=dc_id)
-            )
-            await first.invoke(
-                raw.functions.auth.ImportAuthorization(
-                    id=exported.id,
-                    bytes=exported.bytes,
-                )
-            )
-            sessions: List[Session] = [first]
-            for _ in range(MEDIA_SESSION_POOL_SIZE - 1):
-                s = Session(self.client, dc_id, auth_key, test_mode, is_media=True)
-                await s.start()
-                sessions.append(s)
-            return sessions
-
-        auth_key = await self.client.storage.auth_key()
-        sessions = []
-        for _ in range(MEDIA_SESSION_POOL_SIZE):
-            s = Session(self.client, dc_id, auth_key, test_mode, is_media=True)
-            await s.start()
-            sessions.append(s)
-        return sessions
+        # Keep workers conservative (2-4): hammering a handful of media sockets
+        # with more parallel invokes is what triggers the DC disconnects.
+        self.concurrency = max(MIN_WORKERS, min(MAX_WORKERS, concurrency))
 
     @staticmethod
-    async def _close_media_pool(sessions: List[Session]) -> None:
-        for s in sessions:
+    async def _stop_media_session(session: Optional[Session]) -> None:
+        """Best-effort stop of a (possibly broken) MTProto media session."""
+        if session is None:
+            return
+        try:
+            await session.stop()
+        except Exception:
+            pass
+
+    async def _new_media_session(
+        self, dc_id: int, auth_key: bytes, test_mode: bool
+    ) -> Optional[Session]:
+        """Start one media session, retrying transient failures.
+
+        Returns the live Session, or None if it could not be started after
+        MEDIA_SESSION_START_RETRIES attempts.
+        """
+        session: Optional[Session] = None
+        for attempt in range(1, MEDIA_SESSION_START_RETRIES + 1):
             try:
-                await s.stop()
+                session = Session(self.client, dc_id, auth_key, test_mode, is_media=True)
+                await session.start()
+                return session
+            except TRANSIENT_NET_ERRORS as exc:
+                logger.warning(
+                    "Media session start on DC %d failed (attempt %d/%d): %r",
+                    dc_id,
+                    attempt,
+                    MEDIA_SESSION_START_RETRIES,
+                    exc,
+                )
+                await self._stop_media_session(session)
+                session = None
+                await asyncio.sleep(min(8.0, 2.0 ** (attempt - 1)))
             except Exception:
-                pass
+                await self._stop_media_session(session)
+                raise
+        await self._stop_media_session(session)
+        return None
+
+    async def _get_media_auth(self, dc_id: int) -> Tuple[bytes, bool]:
+        """Return (auth_key, test_mode) for dc_id, authorizing foreign DCs.
+
+        For a DC other than the main one, a fresh auth key is created and the
+        exported authorization is imported ONCE on a probe session; every
+        media session sharing that auth key is then already authorized.
+        """
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, MEDIA_SESSION_START_RETRIES + 1):
+            try:
+                main_dc_id = await self.client.storage.dc_id()
+                test_mode = await self.client.storage.test_mode()
+                if dc_id == main_dc_id:
+                    auth_key = await self.client.storage.auth_key()
+                    return auth_key, test_mode
+
+                auth_key = await Auth(self.client, dc_id, test_mode).create()
+                probe = await self._new_media_session(dc_id, auth_key, test_mode)
+                if probe is None:
+                    raise ConnectionError(f"Could not connect a media session to DC {dc_id}.")
+                try:
+                    exported = await self.client.invoke(
+                        raw.functions.auth.ExportAuthorization(dc_id=dc_id)
+                    )
+                    await probe.invoke(
+                        raw.functions.auth.ImportAuthorization(
+                            id=exported.id,
+                            bytes=exported.bytes,
+                        )
+                    )
+                finally:
+                    await self._stop_media_session(probe)
+                return auth_key, test_mode
+            except TRANSIENT_NET_ERRORS as exc:
+                last_exc = exc
+                logger.warning(
+                    "Preparing media DC %d failed (attempt %d/%d): %r",
+                    dc_id,
+                    attempt,
+                    MEDIA_SESSION_START_RETRIES,
+                    exc,
+                )
+                await asyncio.sleep(min(8.0, 2.0 ** (attempt - 1)))
+        raise ConnectionError(f"Could not prepare media DC {dc_id}: {last_exc!r}")
 
     @staticmethod
     def _extract_file_id_from_message(msg: Message) -> str:
@@ -235,7 +318,7 @@ class TurboDownloader:
         dest_path: str,
         progress_cb: Optional[Callable[[int, int, float], Awaitable[None]]] = None,
     ) -> str:
-        """Download a video/document from a Message to dest_path using 16x pipelining."""
+        """Download a video/document from a Message to dest_path with retrying workers."""
         media = message.video or message.document
         if not media:
             raise ValueError("Message contains no video or document.")
@@ -257,10 +340,21 @@ class TurboDownloader:
 
         Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
         total_chunks = math.ceil(file_size / CHUNK_SIZE)
+        worker_count = min(self.concurrency, max(1, total_chunks))
 
-        # Retry outer loop only if Telegram requests a FileMigrate to another DC
+        # Outer loop: only a FileMigrate to another DC restarts the download.
         for _migrate_attempt in range(3):
-            sessions = await self._create_media_pool(dc_id)
+            auth_key, test_mode = await self._get_media_auth(dc_id)
+
+            # One dedicated session slot per worker. Workers recreate ONLY
+            # their own slot when the session breaks, so recovery never
+            # disturbs a peer worker's live session.
+            live_sessions: List[Optional[Session]] = [None] * worker_count
+            for idx in range(worker_count):
+                live_sessions[idx] = await self._new_media_session(dc_id, auth_key, test_mode)
+            if all(s is None for s in live_sessions):
+                raise ConnectionError(f"No media session could be started on DC {dc_id}.")
+
             fd = os.open(dest_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
             queue: asyncio.Queue[int] = asyncio.Queue()
             for idx in range(total_chunks):
@@ -285,7 +379,6 @@ class TurboDownloader:
 
             async def worker(worker_idx: int) -> None:
                 nonlocal last_report, migrate_target, fatal_error
-                session = sessions[worker_idx % len(sessions)]
 
                 while True:
                     if fatal_error is not None or migrate_target is not None:
@@ -296,9 +389,43 @@ class TurboDownloader:
                         return
 
                     success = False
-                    for attempt in range(1, MAX_CHUNK_RETRIES + 1):
+                    net_retries = 0   # transport errors + session-start failures + RPC errors
+                    flood_retries = 0
+
+                    while True:
                         if fatal_error is not None or migrate_target is not None:
                             break
+
+                        # Ensure a live media session; recreate a broken one.
+                        session = live_sessions[worker_idx]
+                        if session is None or not session.is_connected:
+                            logger.info(
+                                "Worker %d: (re)starting media session on DC %d...",
+                                worker_idx,
+                                dc_id,
+                            )
+                            session = await self._new_media_session(dc_id, auth_key, test_mode)
+                            live_sessions[worker_idx] = session
+                            if session is None:
+                                net_retries += 1
+                                if net_retries > MAX_CHUNK_RETRIES:
+                                    if fatal_error is None:
+                                        fatal_error = ConnectionError(
+                                            f"Worker {worker_idx}: media session could not "
+                                            f"be re-established after {MAX_CHUNK_RETRIES} retries."
+                                        )
+                                    break
+                                delay = min(16.0, 2.0 ** (net_retries - 1))
+                                logger.warning(
+                                    "Worker %d: session start failed; retry %d/%d in %.0fs",
+                                    worker_idx,
+                                    net_retries,
+                                    MAX_CHUNK_RETRIES,
+                                    delay,
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+
                         seen_gen = state["ref_generation"]
                         location = raw.types.InputDocumentFileLocation(
                             id=media_id,
@@ -338,14 +465,73 @@ class TurboDownloader:
                             migrate_target = int(exc.value)
                             break
                         except FloodWait as exc:
-                            await asyncio.sleep(int(exc.value) + 1)
-                        except (RPCError, TimeoutError, ConnectionError, OSError) as exc:
-                            if attempt == MAX_CHUNK_RETRIES:
-                                fatal_error = exc
+                            # FloodWait is a rate limit, not a broken socket:
+                            # wait the requested time and retry the SAME offset
+                            # without burning the network retry budget.
+                            flood_retries += 1
+                            wait_sec = int(exc.value) + 1
+                            if flood_retries > MAX_FLOODWAIT_RETRIES or wait_sec > MAX_FLOODWAIT_SLEEP:
+                                if fatal_error is None:
+                                    fatal_error = exc
                                 break
-                            await asyncio.sleep(min(10, 1.5 * attempt))
+                            logger.warning(
+                                "Worker %d: Telegram FloodWait %ds at offset %d (retry %d/%d)",
+                                worker_idx,
+                                int(exc.value),
+                                offset,
+                                flood_retries,
+                                MAX_FLOODWAIT_RETRIES,
+                            )
+                            await asyncio.sleep(wait_sec)
+                        except TRANSIENT_NET_ERRORS as exc:
+                            # Connection lost / Broken pipe / timeout: do NOT
+                            # abort. Discard the broken session, recreate it,
+                            # back off exponentially (1s, 2s, 4s, 8s, 16s) and
+                            # retry the exact same chunk offset.
+                            net_retries += 1
+                            if net_retries > MAX_CHUNK_RETRIES:
+                                if fatal_error is None:
+                                    fatal_error = exc
+                                break
+                            delay = min(16.0, 2.0 ** (net_retries - 1))  # 1s, 2s, 4s, 8s, 16s
+                            logger.warning(
+                                "Worker %d: transient network error at offset %d: %r; "
+                                "recreating media session (retry %d/%d in %.0fs)",
+                                worker_idx,
+                                offset,
+                                exc,
+                                net_retries,
+                                MAX_CHUNK_RETRIES,
+                                delay,
+                            )
+                            await self._stop_media_session(session)
+                            live_sessions[worker_idx] = None  # recreated at loop top
+                            await asyncio.sleep(delay)
+                        except RPCError as exc:
+                            # Protocol-level Telegram error (e.g. 500/503
+                            # hiccups): the session itself is healthy, so keep
+                            # it and retry the same offset with backoff.
+                            net_retries += 1
+                            if net_retries > MAX_CHUNK_RETRIES:
+                                if fatal_error is None:
+                                    fatal_error = exc
+                                break
+                            delay = min(16.0, 2.0 ** (net_retries - 1))
+                            logger.warning(
+                                "Worker %d: Telegram RPC error at offset %d: %r "
+                                "(retry %d/%d in %.0fs)",
+                                worker_idx,
+                                offset,
+                                exc,
+                                net_retries,
+                                MAX_CHUNK_RETRIES,
+                                delay,
+                            )
+                            await asyncio.sleep(delay)
                         except Exception as exc:
-                            fatal_error = exc
+                            # Anything else is unexpected: abort the download.
+                            if fatal_error is None:
+                                fatal_error = exc
                             break
 
                     queue.task_done()
@@ -354,12 +540,12 @@ class TurboDownloader:
                         return
 
             try:
-                worker_count = min(self.concurrency, max(1, total_chunks))
                 tasks = [asyncio.create_task(worker(i)) for i in range(worker_count)]
                 await asyncio.gather(*tasks)
             finally:
                 os.close(fd)
-                await self._close_media_pool(sessions)
+                for s in live_sessions:
+                    await self._stop_media_session(s)
 
             if migrate_target is not None:
                 logger.info("Switching download DC from %d to %d", dc_id, migrate_target)

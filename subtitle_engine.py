@@ -26,17 +26,28 @@ logger = logging.getLogger("turbo_tv.subtitles")
 DEFAULT_FONTS_DIR = "/content/custom_fonts"
 SINHALA_FONT_FAMILY = "Noto Sans Sinhala"
 
-# Static hinted TTF URLs for Noto Sans Sinhala (primary + fallback)
+# Static hinted TTF mirrors for Noto Sans Sinhala (primary + CDN fallback).
+# NOTE: the old notofonts/sinhala and google/fonts raw URLs now return HTTP
+# 404. notofonts.github.io is the official release host for built Noto fonts
+# and jsDelivr mirrors it; both are verified to serve the hinted TTFs.
 FONT_DOWNLOAD_URLS = {
     "NotoSansSinhala-Regular.ttf": [
-        "https://raw.githubusercontent.com/notofonts/sinhala/main/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Regular.ttf",
-        "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssinhala/static/NotoSansSinhala-Regular.ttf",
+        "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Regular.ttf",
+        "https://cdn.jsdelivr.net/gh/notofonts/notofonts.github.io@main/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Regular.ttf",
     ],
     "NotoSansSinhala-Bold.ttf": [
-        "https://raw.githubusercontent.com/notofonts/sinhala/main/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Bold.ttf",
-        "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssinhala/static/NotoSansSinhala-Bold.ttf",
+        "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Bold.ttf",
+        "https://cdn.jsdelivr.net/gh/notofonts/notofonts.github.io@main/fonts/NotoSansSinhala/hinted/ttf/NotoSansSinhala-Bold.ttf",
     ],
 }
+
+# Valid TTF magic headers; used to reject error pages saved as font files.
+_TTF_MAGIC = (b"\x00\x01\x00\x00", b"true", b"OTTO")
+
+
+def _is_valid_ttf(data: bytes) -> bool:
+    """Return True when data looks like a real TTF (magic + sane size)."""
+    return len(data) > 10_000 and data[:4] in _TTF_MAGIC
 
 SUPPORTED_SUB_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt"}
 
@@ -117,43 +128,86 @@ class DialogueEvent:
 
 
 def ensure_sinhala_fonts(fonts_dir: str = DEFAULT_FONTS_DIR) -> str:
-    """Ensure static hinted Noto Sans Sinhala TTF fonts exist and refresh fontconfig."""
+    """Ensure static hinted Noto Sans Sinhala TTF fonts exist and refresh fontconfig.
+
+    Order of preference (avoids network access and HTTP 404 log spam whenever
+    possible):
+    1. Fonts already present in ``fonts_dir``.
+    2. System-installed Noto Sinhala fonts copied into ``fonts_dir`` (the
+       Debian/Ubuntu ``fonts-noto-core`` package installed by colab_run.ipynb
+       provides them in Colab).
+    3. Download from the official notofonts release mirrors (raw.githubusercontent
+       + jsDelivr CDN). Individual mirror failures are logged at DEBUG level;
+       only a total failure for a font logs a single warning.
+    """
     target = Path(fonts_dir)
     target.mkdir(parents=True, exist_ok=True)
-    downloaded_any = False
+    changed = False
+
+    system_roots = (
+        "/usr/share/fonts/truetype/noto",
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+    )
 
     for filename, urls in FONT_DOWNLOAD_URLS.items():
         dest = target / filename
-        if dest.is_file() and dest.stat().st_size > 10_000:
+        if dest.is_file() and _is_valid_ttf(dest.read_bytes()):
             continue
 
-        # Attempt download from official static hinted TTF mirrors
+        # 1) Copy from the system Noto installation when available (offline).
         fetched = False
-        for url in urls:
+        for sys_root in system_roots:
+            root = Path(sys_root)
+            if not root.exists():
+                continue
+            matches = [m for m in root.rglob(filename) if m.is_file()]
+            if not matches:
+                continue
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "turbo-tv-streamer/1.0"})
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    data = resp.read()
-                if len(data) > 10_000:
+                data = matches[0].read_bytes()
+                if _is_valid_ttf(data):
                     dest.write_bytes(data)
-                    fetched = True
-                    downloaded_any = True
-                    logger.info("Downloaded font %s (%d bytes)", filename, len(data))
-                    break
-            except Exception as exc:
-                logger.warning("Font download failed from %s: %s", url, exc)
-
-        # Fallback: copy from system Noto installation if present
-        if not fetched:
-            for sys_root in ("/usr/share/fonts/truetype/noto", "/usr/share/fonts"):
-                matches = list(Path(sys_root).rglob(filename)) if Path(sys_root).exists() else []
-                if matches:
-                    shutil.copy2(matches[0], dest)
-                    downloaded_any = True
+                    changed = True
                     logger.info("Copied system font %s to %s", matches[0], dest)
+                    fetched = True
                     break
+                logger.debug("System font %s is not a valid TTF; skipping", matches[0])
+            except OSError as exc:
+                logger.debug("System font %s unusable: %s", matches[0], exc)
 
-    if downloaded_any or not (target / ".fc_cached").exists():
+        # 2) Download from official mirrors only if the system has nothing.
+        if not fetched:
+            data: Optional[bytes] = None
+            for url in urls:
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "turbo-tv-streamer/1.0"})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        body = resp.read()
+                    if _is_valid_ttf(body):
+                        data = body
+                        break
+                    logger.debug(
+                        "Font mirror %s returned invalid content (%d bytes)", url, len(body)
+                    )
+                except Exception as exc:
+                    # A 404/connection error from one mirror is expected and
+                    # retried on the next mirror; keep it quiet at DEBUG level
+                    # so logs are not spammed with HTTP 404 warnings.
+                    logger.debug("Font mirror %s failed: %s", url, exc)
+            if data is not None:
+                dest.write_bytes(data)
+                changed = True
+                logger.info("Downloaded font %s (%d bytes)", filename, len(data))
+            else:
+                logger.warning(
+                    "Font %s was not found on the system or in any mirror; "
+                    "Sinhala burn-in may fall back to a substitute font. "
+                    "Install fonts-noto-core or check network access.",
+                    filename,
+                )
+
+    if changed or not (target / ".fc_cached").exists():
         try:
             subprocess.run(["fc-cache", "-f", str(target)], check=False, capture_output=True, timeout=30)
             subprocess.run(["fc-cache", "-f"], check=False, capture_output=True, timeout=30)

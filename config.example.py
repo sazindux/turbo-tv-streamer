@@ -9,8 +9,9 @@ API_HASH = "your_telegram_api_hash"
 BOT_TOKEN = "123456789:your_telegram_bot_token"
 OWNER_ID = 123456789  # Your numeric Telegram user ID
 
-# Parallel upload.GetFile workers (default 16 across 4 media sessions)
-CONCURRENCY = 16
+# Parallel upload.GetFile workers (clamped to 2-4; conservative parallelism
+# avoids Telegram DC disconnects like "Connection lost" / "Broken pipe")
+CONCURRENCY = 4
 
 # Local Colab SSD directories
 DOWNLOAD_DIR = "/content/tmp_downloads"

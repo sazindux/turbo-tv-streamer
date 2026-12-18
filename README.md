@@ -3,7 +3,7 @@
 Personal Telegram-to-Google-Drive video streamer designed for 1-click Google Colab deployment and Android TV browsers.
 
 ## Features
-- **16x Pipelined MTProto Downloader**: Uses `pyrogram` + `tgcrypto` with 4 dedicated DC media sessions and 16 parallel `upload.GetFile` workers writing via `os.pwrite`.
+- **Resilient Pipelined MTProto Downloader**: Uses `pyrogram` + `tgcrypto` with 2-4 dedicated DC media sessions (one per worker, conservative by default to avoid DC disconnects) writing via `os.pwrite`. Transient socket errors (`Connection lost`, `[Errno 32] Broken pipe`, timeouts) no longer abort the download: the broken session is safely recreated and the exact chunk offset retried with exponential backoff (1s/2s/4s/8s/16s, up to 5 retries per chunk), `FloodWait` sleeps the requested time and retries, and the job aborts only when a chunk exceeds the retry budget.
 - **Single-Login Persistence**: Saves the Pyrogram bot session string in your `Telegram_Videos` Google Drive folder (`.bot_session_<prefix>.txt`) to avoid repeated `ImportBotAuthorization` FloodWaits.
 - **Automatic Colab Drive Auth (default)**: Uses Google Colab's built-in browser login (`google.colab.auth.authenticate_user()`), so there is **no Google Cloud OAuth setup and no `GDRIVE_TOKEN` secret required** — just click Allow in the popup. Uploads in 100 MB resumable chunks and returns fullscreen `/preview` and `/view` links.
 - **Optional Zero-Popup Mode**: Set a personal OAuth2 Refresh Token JSON (`GDRIVE_TOKEN`) in Colab Secrets to skip the popup entirely (headless/scheduled runs).
